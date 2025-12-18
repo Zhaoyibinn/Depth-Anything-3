@@ -265,6 +265,7 @@ class DepthAnything3Net(nn.Module):
             patch_start_idx=0,
             images=in_images,
         )
+        # gs头本质上就是个DPT头
         raw_gaussians = gs_outs.raw_gs
         densities = gs_outs.raw_gs_conf
 
@@ -410,6 +411,10 @@ class NestedDepthAnything3Net(nn.Module):
         # Apply scaling to depth and extrinsics
         output.depth *= scale_factor
         output.extrinsics[:, :, :3, 3] *= scale_factor
+        gaussians = getattr(output, "gaussians", None)
+        if gaussians is not None:
+            gaussians.means = gaussians.means * scale_factor
+            gaussians.scales = gaussians.scales * scale_factor
         output.is_metric = 1
         output.scale_factor = scale_factor.item()
 

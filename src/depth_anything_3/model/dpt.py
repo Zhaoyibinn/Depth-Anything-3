@@ -177,6 +177,7 @@ class DPT(nn.Module):
         """
         B, S, N, C = feats[0][0].shape
         feats = [feat[0].reshape(B * S, N, C) for feat in feats]
+        # 不要那个头上的标记 就用哪些稠密的特征
 
         # update image info, used by the GS-DPT head
         extra_kwargs = {}

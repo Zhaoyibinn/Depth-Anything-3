@@ -22,6 +22,7 @@ import trimesh
 from loop_utils.alignment_torch import robust_weighted_estimate_sim3_torch
 from loop_utils.alignment_triton import robust_weighted_estimate_sim3_triton
 from numba import njit
+from plyfile import PlyData, PlyElement
 from sklearn.linear_model import LinearRegression, RANSACRegressor
 
 
@@ -600,6 +601,34 @@ def merge_ply_files(input_dir, output_path):
                 out_f.write(data)
 
     print(f"Merge completed! Total points: {total_vertices}")
+    print(f"Output file: {output_path}")
+
+
+def merge_gs_ply_files(input_dir, output_path, downsample=1.0):
+    """Merge Gaussian splatting PLY exports into a single file."""
+
+    print("Merging GS PLY files...")
+
+    input_files = sorted(glob.glob(os.path.join(input_dir, "*.ply")))
+    if not input_files:
+        print("No GS PLY files found")
+        return
+
+    merged_vertices = []
+    for idx, file in enumerate(input_files):
+        print(f"Processing GS {idx+1}/{len(input_files)}: {file}")
+        ply_data = PlyData.read(file)
+        vertex_data = ply_data["vertex"].data
+        merged_vertices.append(vertex_data)
+
+    all_vertices = np.concatenate(merged_vertices)
+    downsample_step = max(1, int(round(downsample)))
+    if downsample_step > 1:
+        all_vertices = np.ascontiguousarray(all_vertices[::downsample_step])
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    PlyData([PlyElement.describe(all_vertices, "vertex")]).write(output_path)
+
+    print(f"GS merge completed! Total vertices: {len(all_vertices)}")
     print(f"Output file: {output_path}")
 
 

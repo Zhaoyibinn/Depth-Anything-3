@@ -68,7 +68,8 @@ def rotate_sh(
 
         # switch axes: yzx -> xyz
         P = torch.tensor([[0, 0, 1], [1, 0, 0], [0, 1, 0]]).unsqueeze(0).to(rotations_float32)
-        permuted_rotations = torch.linalg.inv(P) @ rotations_float32 @ P
+        # permuted_rotations = torch.linalg.inv(P) @ rotations_float32 @ P
+        permuted_rotations = P.transpose(-2, -1) @ rotations_float32 @ P
 
         # ensure rotation has det == 1 in float32 type
         permuted_rotations_so3 = project_to_so3_strict(permuted_rotations)

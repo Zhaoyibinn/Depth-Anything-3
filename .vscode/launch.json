@@ -1,0 +1,35 @@
+{
+    // 使用 IntelliSense 了解相关属性。 
+    // 悬停以查看现有属性的描述。
+    // 欲了解更多信息，请访问: https://go.microsoft.com/fwlink/?linkid=830387
+    "version": "0.2.0",
+    "configurations": [
+
+        {
+             
+            "name": "da3_streaming.py",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "da3_streaming/da3_streaming.py",
+            "console": "integratedTerminal",
+            "args": [
+
+                "--image_dir", "data/milk_iphone_long/images_masked", 
+                // "--image_dir", "data/milk_iphone_short/images", 
+                "--output_dir", "output", 
+                "--config", "da3_streaming/configs/base_config.yaml"
+            ]
+        },
+        {
+             
+            "name": "demo.py",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "demo.py",
+            "console": "integratedTerminal",
+            "args": [
+                
+            ]
+        }
+    ]
+}

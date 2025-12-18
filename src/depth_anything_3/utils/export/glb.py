@@ -18,6 +18,11 @@ import os
 import numpy as np
 import trimesh
 
+try:
+    import open3d as o3d
+except ImportError:  # pragma: no cover - optional dependency
+    o3d = None
+
 from depth_anything_3.specs import Prediction
 from depth_anything_3.utils.logger import logger
 
@@ -138,7 +143,7 @@ def export_to_glb(
         prediction.conf,
         conf_thr,
     )
-
+    _save_pointcloud_with_open3d(points, colors, export_dir)
     # 5) Based on first camera orientation + glTF axis system, center by point cloud,
     # construct alignment transform, and apply to point cloud
     A = _compute_alignment_transform_first_cam_glTF_center_by_points(
@@ -150,7 +155,8 @@ def export_to_glb(
 
     # 6) Clean + downsample
     points, colors = _filter_and_downsample(points, colors, num_max_points)
-
+    
+    
     # 7) Assemble scene (add point cloud first)
     scene = trimesh.Scene()
     if scene.metadata is None:
@@ -261,6 +267,26 @@ def _filter_and_downsample(points: np.ndarray, colors: np.ndarray, num_max: int)
         idx = np.random.choice(points.shape[0], num_max, replace=False)
         points, colors = points[idx], colors[idx]
     return points, colors
+
+def _save_pointcloud_with_open3d(
+    points: np.ndarray, colors: np.ndarray, export_dir: str, filename: str = "scene_open3d.ply"
+) -> str | None:
+    if o3d is None:
+        logger.warning("Open3D not installed; skipping ply export")
+        return None
+    if points.shape[0] == 0:
+        logger.info("No points to export with Open3D")
+        return None
+    pc = o3d.geometry.PointCloud()
+    pc.points = o3d.utility.Vector3dVector(points.astype(np.float64))
+    colors_float = colors.astype(np.float64)
+    if colors_float.max() > 1.0:
+        colors_float = np.clip(colors_float / 255.0, 0.0, 1.0)
+    pc.colors = o3d.utility.Vector3dVector(colors_float)
+    ply_path = os.path.join(export_dir, filename)
+    o3d.io.write_point_cloud(ply_path, pc)
+    logger.info(f"Saved Open3D point cloud: {ply_path}")
+    return ply_path
 
 
 def _estimate_scene_scale(points: np.ndarray, fallback: float = 1.0) -> float:

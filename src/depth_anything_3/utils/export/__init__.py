@@ -45,7 +45,7 @@ def export(
     elif export_format == "depth_vis":
         export_to_depth_vis(prediction, export_dir)
     elif export_format == "gs_ply":
-        export_to_gs_ply(prediction, export_dir, **kwargs.get(export_format, {}))
+        export_to_gs_ply(prediction, export_dir, conf_thresh_percentile = kwargs.get("glb", {})['conf_thresh_percentile'])
     elif export_format == "gs_video":
         export_to_gs_video(prediction, export_dir, **kwargs.get(export_format, {}))
     elif export_format == "colmap":

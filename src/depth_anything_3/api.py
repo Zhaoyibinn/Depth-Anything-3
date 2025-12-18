@@ -85,7 +85,9 @@ class DepthAnything3(nn.Module, PyTorchModelHubMixin):
         self.model_name = model_name
 
         # Build the underlying network
-        self.config = load_config(MODEL_REGISTRY[self.model_name])
+        # self.config = load_config(MODEL_REGISTRY[self.model_name])
+        self.config = kwargs['config']
+
         self.model = create_object(self.config)
         self.model.eval()
 

@@ -262,11 +262,14 @@ class DinoVisionTransformer(nn.Module):
         B, S, nc, w, h = x.shape
         x = rearrange(x, "b s c h w -> (b s) c h w")
         x = self.patch_embed(x)
+        # 图像编码为token
         if masks is not None:
             x = torch.where(masks.unsqueeze(-1), self.mask_token.to(x.dtype).unsqueeze(0), x)
         cls_token = self.prepare_cls_token(B, S)
+        # 每张图像独立的一个token 用来回归相机参数什么的
         x = torch.cat((cls_token, x), dim=1)
         x = x + self.interpolate_pos_encoding(x, w, h)
+        # 位置编码
         if self.register_tokens is not None:
             x = torch.cat(
                 (
@@ -305,6 +308,7 @@ class DinoVisionTransformer(nn.Module):
         pos, pos_nodiff = self._prepare_rope(B, S, H, W, x.device)
 
         for i, blk in enumerate(self.blocks):
+            # 开始处理多层叠在一起的block
             if i < self.rope_start or self.rope is None:
                 g_pos, l_pos = None, None
             else:
@@ -316,9 +320,12 @@ class DinoVisionTransformer(nn.Module):
                 strategy = kwargs.get("ref_view_strategy", "saddle_balanced")
                 logger.info(f"Selecting reference view using strategy: {strategy}")
                 b_idx = select_reference_view(x, strategy=strategy)
+                # 在这里先找到最"均衡"的视角 将其作为参考视图
                 # Reorder views to place reference view first
                 x = reorder_by_reference(x, b_idx)
+                # 把参考视图放到第一个
                 local_x = reorder_by_reference(local_x, b_idx)
+                # local_x就是局部注意力机制的结果 每次都要存 和全局注意力区分开
 
             if self.alt_start != -1 and i == self.alt_start:
                 if kwargs.get("cam_token", None) is not None:
@@ -343,7 +350,9 @@ class DinoVisionTransformer(nn.Module):
                 # Restore original view order if reordering was applied
                 if x.shape[1] >= THRESH_FOR_REF_SELECTION and self.alt_start != -1 and 'b_idx' in locals():
                     out_x = restore_original_order(out_x, b_idx)
+                    # 之前按照参考视图重新排序过 现在要还原回去
                 output.append((out_x[:, :, 0], out_x))
+                # 第一个token用来恢复相机信息
             if i in export_feat_layers:
                 aux_output.append(x)
         return output, aux_output

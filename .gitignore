@@ -29,7 +29,15 @@ input_images*/
 # OS files
 .DS_Store
 
-.vscode
+# .vscode
 src/debug_main.py
 temp*.png
 /outputs
+
+
+data
+da3_streaming/weights
+output
+test.png
+test.ply
+test.py

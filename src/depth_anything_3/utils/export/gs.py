@@ -14,11 +14,16 @@
 
 import os
 from typing import Literal, Optional
+from pathlib import Path
+
 import moviepy.editor as mpy
+import numpy as np
 import torch
+from PIL import Image
 
 from depth_anything_3.model.utils.gs_renderer import run_renderer_in_chunk_w_trj_mode
 from depth_anything_3.specs import Prediction
+from depth_anything_3.utils.export.glb import get_conf_thresh
 from depth_anything_3.utils.gsply_helpers import save_gaussian_ply
 from depth_anything_3.utils.layout_helpers import hcat, vcat
 from depth_anything_3.utils.visualize import vis_depth_map_tensor
@@ -36,11 +41,27 @@ def export_to_gs_ply(
     gs_views_interval: Optional[
         int
     ] = 1,  # export GS every N views, useful for extremely dense inputs
+    conf_thresh: float = 1.05,
+    conf_thresh_percentile: float = 40.0,
+    ensure_thresh_percentile: float = 90.0,
 ):
+    # conf_mask_dir = Path(export_dir) / "gs_ply" / "conf_mask"
     gs_world = prediction.gaussians
     pred_depth = torch.from_numpy(prediction.depth).unsqueeze(-1).to(gs_world.means)  # v h w 1
     idx = 0
     os.makedirs(os.path.join(export_dir, "gs_ply"), exist_ok=True)
+    if prediction.conf is not None:
+        # os.makedirs(conf_mask_dir, exist_ok=True)
+        conf_thr = get_conf_thresh(
+            prediction,
+            getattr(prediction, "sky_mask", None),
+            conf_thresh,
+            conf_thresh_percentile,
+            ensure_thresh_percentile,
+    )
+
+        conf_mask = prediction.conf >= conf_thr
+
     save_path = os.path.join(export_dir, f"gs_ply/{idx:04d}.ply")
     if gs_views_interval is None:  # select around 12 views in total
         gs_views_interval = max(pred_depth.shape[0] // 12, 1)
@@ -55,6 +76,7 @@ def export_to_gs_ply(
         prune_by_depth_percent=0.9,
         prune_border_gs=True,
         match_3dgs_mcmc_dev=False,
+        conf_mask = conf_mask
     )
 
 
@@ -87,10 +109,6 @@ def export_to_gs_video(
         tgt_extrs = extrinsics
     else:
         tgt_extrs = torch.from_numpy(prediction.extrinsics).unsqueeze(0).to(gs_world.means)
-        if prediction.is_metric:
-            scale_factor = prediction.scale_factor
-            if scale_factor is not None:
-                tgt_extrs[:, :, :3, 3] /= scale_factor
     tgt_intrs = (
         intrinsics
         if intrinsics is not None

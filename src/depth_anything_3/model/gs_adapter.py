@@ -23,6 +23,7 @@ from depth_anything_3.utils.geometry import affine_inverse, get_world_rays, samp
 from depth_anything_3.utils.pose_align import batch_align_poses_umeyama
 from depth_anything_3.utils.sh_helpers import rotate_sh
 
+import logging
 
 class GaussianAdapter(nn.Module):
 
@@ -34,6 +35,7 @@ class GaussianAdapter(nn.Module):
         pred_offset_xy: bool = True,
         gaussian_scale_min: float = 1e-5,
         gaussian_scale_max: float = 30.0,
+        filter_with_opacity: float = 1.0,
     ):
         super().__init__()
         self.sh_degree = sh_degree
@@ -42,6 +44,13 @@ class GaussianAdapter(nn.Module):
         self.pred_offset_xy = pred_offset_xy
         self.gaussian_scale_min = gaussian_scale_min
         self.gaussian_scale_max = gaussian_scale_max
+        self.filter_with_opacity = filter_with_opacity
+
+        # self.pred_offset_depth =False
+        # self.pred_offset_xy = False
+        
+        self.offset = True
+
 
         # Create a mask for the spherical harmonics coefficients. This ensures that at
         # initialization, the coefficients are biased towards having a large DC
@@ -80,8 +89,14 @@ class GaussianAdapter(nn.Module):
 
         # 1. compute 3DGS means
         # 1.1) offset the predicted depth if needed
+        if not self.offset:
+            logging.warning("注意 手动将 pred_offset_depth 和 pred_offset_xy 设为 False 并且删除了输出的")
         if self.pred_offset_depth:
-            gs_depths = depths + raw_gaussians[..., -1]
+        # if False:
+            if self.offset:
+                gs_depths = depths + raw_gaussians[..., -1]
+            else:
+                gs_depths = depths
             raw_gaussians = raw_gaussians[..., :-1]
         else:
             gs_depths = depths
@@ -104,9 +119,11 @@ class GaussianAdapter(nn.Module):
         xy_ray = xy_ray[None, None, ...].expand(b, v, -1, -1, -1)  # b v h w xy
         # offset xy if needed
         if self.pred_offset_xy:
-            pixel_size = 1 / torch.tensor((W, H), dtype=xy_ray.dtype, device=device)
-            offset_xy = raw_gaussians[..., :2]
-            xy_ray = xy_ray + offset_xy * pixel_size
+        # if False:
+            if self.offset:
+                pixel_size = 1 / torch.tensor((W, H), dtype=xy_ray.dtype, device=device)
+                offset_xy = raw_gaussians[..., :2]
+                xy_ray = xy_ray + offset_xy * pixel_size
             raw_gaussians = raw_gaussians[..., 2:]  # skip the offset_xy
         # 1.4) unproject depth + xy to world ray
         origins, directions = get_world_rays(
@@ -116,6 +133,7 @@ class GaussianAdapter(nn.Module):
         )
         gs_means_world = origins + directions * gs_depths[..., None]
         gs_means_world = rearrange(gs_means_world, "b v h w d -> b (v h w) d")
+        # 生成高斯中心均值
 
         # 2. compute other GS attributes
         scales, rotations, sh = raw_gaussians.split((3, 4, 3 * self.d_sh), dim=-1)
@@ -127,6 +145,7 @@ class GaussianAdapter(nn.Module):
         scales = scale_min + (scale_max - scale_min) * scales.sigmoid()
         pixel_size = 1 / torch.tensor((W, H), dtype=dtype, device=device)
         multiplier = self.get_scale_multiplier(intr_normed, pixel_size)
+        # 基于内参和像素 生成一个尺度因子
         gs_scales = scales * gs_depths[..., None] * multiplier[..., None, None, None]
         gs_scales = rearrange(gs_scales, "b v h w d -> b (v h w) d")
 
@@ -143,6 +162,7 @@ class GaussianAdapter(nn.Module):
             w=W,
         )
         world_quat_wxyz = cam_quat_xyzw_to_world_quat_wxyz(cam_quat_xyzw, c2w_mat)
+        # 生成GS在世界坐标系下的rot
         gs_rotations_world = world_quat_wxyz  # b (v h w) c
 
         # 2.3) 3DGS color / SH coefficient (world space)
@@ -159,6 +179,20 @@ class GaussianAdapter(nn.Module):
 
         # 2.4) 3DGS opacity
         gs_opacities = rearrange(opacities, "b v h w ... -> b (v h w) ...")
+        
+        keep_count = gs_opacities.shape[1]
+        keep_ratio = float(min(max(self.filter_with_opacity, 0.0), 1.0))
+        keep_count = min(keep_count, max(1, int(gs_opacities.shape[1] * keep_ratio)))
+        keep_count = min(keep_count, gs_opacities.shape[1])
+        if keep_ratio < 1.0 and gs_opacities.shape[1] > 1:
+            # opacity_scores = gs_opacities.mean(dim=-1)
+            topk_idx = torch.topk(gs_opacities, keep_count, dim=1).indices
+            # gs_means_world = self._gather_by_indices(gs_means_world, topk_idx)
+            # gs_scales = self._gather_by_indices(gs_scales, topk_idx)
+            # gs_rotations_world = self._gather_by_indices(gs_rotations_world, topk_idx)
+            # gs_sh_world = self._gather_by_indices(gs_sh_world, topk_idx)
+            # gs_opacities = self._gather_by_indices(gs_opacities, topk_idx)
+
 
         return Gaussians(
             means=gs_means_world,
@@ -166,6 +200,7 @@ class GaussianAdapter(nn.Module):
             opacities=gs_opacities,
             scales=gs_scales,
             rotations=gs_rotations_world,
+            # topk_mask = topk_idx
         )
 
     def get_scale_multiplier(
@@ -198,3 +233,10 @@ class GaussianAdapter(nn.Module):
             raw_gs_dim += 1
 
         return raw_gs_dim
+
+    def _gather_by_indices(self, tensor: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+        if indices is None:
+            return tensor
+        idx_view = indices.view(indices.shape[0], indices.shape[1], *([1] * (tensor.dim() - 2)))
+        idx_expanded = idx_view.expand(-1, -1, *tensor.shape[2:])
+        return torch.gather(tensor, dim=1, index=idx_expanded)

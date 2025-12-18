@@ -36,6 +36,7 @@ from loop_utils.sim3loop import Sim3LoopOptimizer
 from loop_utils.sim3utils import (
     accumulate_sim3_transforms,
     compute_sim3_ab,
+    merge_gs_ply_files,
     merge_ply_files,
     precompute_scale_chunks_with_depth,
     process_loop_list,
@@ -46,6 +47,9 @@ from loop_utils.sim3utils import (
 from safetensors.torch import load_file
 
 from depth_anything_3.api import DepthAnything3
+from depth_anything_3.model.utils.transform import mat_to_quat, quat_to_mat, standardize_quaternion
+from depth_anything_3.specs import Gaussians, Prediction
+from depth_anything_3.utils.gsply_helpers import save_gaussian_ply
 
 matplotlib.use("Agg")
 
@@ -129,6 +133,78 @@ def remove_duplicates(data_list):
     return result
 
 
+def _tensor_from_value(value, dtype, device):
+    if torch.is_tensor(value):
+        return value.to(dtype=dtype, device=device)
+    return torch.tensor(value, dtype=dtype, device=device)
+
+
+def transform_gaussians_sim3(
+    gaussians: Gaussians, s: float, R: np.ndarray, t: np.ndarray
+) -> Gaussians:
+    if gaussians is None:
+        return None
+
+    means_ref = gaussians.means
+    dtype = means_ref.dtype if torch.is_tensor(means_ref) else torch.float32
+    device = means_ref.device if torch.is_tensor(means_ref) else torch.device("cpu")
+
+    means = _tensor_from_value(gaussians.means, dtype, device)
+    scales = _tensor_from_value(gaussians.scales, dtype, device)
+    rotations = _tensor_from_value(gaussians.rotations, dtype, device)
+    harmonics = _tensor_from_value(gaussians.harmonics, dtype, device)
+    opacities = _tensor_from_value(gaussians.opacities, dtype, device)
+
+    R_torch = _tensor_from_value(R, dtype, device)
+    t_torch = _tensor_from_value(t, dtype, device)
+    s_torch = _tensor_from_value(s, dtype, device)
+
+    means_flat = means.reshape(-1, 3)
+    transformed_means = s_torch * torch.matmul(means_flat, R_torch.transpose(0, 1)) + t_torch
+    means_new = transformed_means.reshape(means.shape)
+
+    scales_new = scales * s_torch
+
+    rot_mat = quat_to_mat(rotations.reshape(-1, 4))
+    rot_mat = rot_mat.reshape(rotations.shape[:-1] + (3, 3))
+    R_expand = R_torch.reshape(1, 1, 3, 3)
+    rot_mat_transformed = torch.matmul(R_expand, rot_mat)
+    rotations_flat = mat_to_quat(rot_mat_transformed.reshape(-1, 3, 3))
+    rotations_new = standardize_quaternion(rotations_flat.reshape(rotations.shape))
+
+    return Gaussians(
+        means=means_new,
+        scales=scales_new,
+        rotations=rotations_new,
+        harmonics=harmonics,
+        opacities=opacities,
+    )
+
+
+def save_gaussian_ply_from_prediction(
+    prediction: Prediction, save_path: str, gs_views_interval: int = 1
+) -> None:
+    gaussians = prediction.gaussians
+    if gaussians is None:
+        return
+
+    ctx_depth = torch.from_numpy(np.asarray(prediction.depth)).unsqueeze(-1)
+    ctx_depth = ctx_depth.to(gaussians.means)
+
+    save_gaussian_ply(
+        gaussians=gaussians,
+        save_path=save_path,
+        ctx_depth=ctx_depth,
+        shift_and_scale=False,
+        save_sh_dc_only=True,
+        gs_views_interval=gs_views_interval,
+        inv_opacity=True,
+        prune_by_depth_percent=0.9,
+        prune_border_gs=True,
+        match_3dgs_mcmc_dev=False,
+    )
+
+
 class DA3_Streaming:
     def __init__(self, image_dir, save_dir, config):
         self.config = config
@@ -198,6 +274,26 @@ class DA3_Streaming:
             self.loop_detector.load_model()
 
         print("init done.")
+
+    def _save_aligned_gaussian_ply(self, chunk_idx, predictions, s, R, t):
+        if predictions is None or getattr(predictions, "gaussians", None) is None:
+            return
+        transformed_gaussians = transform_gaussians_sim3(predictions.gaussians, s, R, t)
+        scaled_depth = np.asarray(predictions.depth) * float(s)
+        export_prediction = Prediction(
+            depth=scaled_depth,
+            is_metric=predictions.is_metric,
+            sky=predictions.sky,
+            conf=predictions.conf,
+            extrinsics=predictions.extrinsics,
+            intrinsics=predictions.intrinsics,
+            processed_images=predictions.processed_images,
+            gaussians=transformed_gaussians,
+            aux=predictions.aux,
+            scale_factor=predictions.scale_factor,
+        )
+        save_path = os.path.join(self.output_dir, "gs_ply", f"chunk_{chunk_idx:04d}.ply")
+        save_gaussian_ply_from_prediction(export_prediction, save_path)
 
     def get_loop_pairs(self):
         self.loop_detector.run()
@@ -270,7 +366,8 @@ class DA3_Streaming:
                 images = chunk_image_paths
                 # images: ['xxx.png', 'xxx.png', ...]
 
-                predictions = self.model.inference(images, ref_view_strategy=ref_view_strategy)
+                predictions = self.model.inference(images, ref_view_strategy=ref_view_strategy,infer_gs=True)
+                # predictions = self.model.inference(images, ref_view_strategy=ref_view_strategy)
 
                 predictions.depth = np.squeeze(predictions.depth)
                 predictions.conf -= 1.0
@@ -280,6 +377,7 @@ class DA3_Streaming:
                 print(predictions.conf.shape)  # [N, H, W] float32
                 print(predictions.extrinsics.shape)  # [N, 3, 4] float32 (w2c)
                 print(predictions.intrinsics.shape)  # [N, 3, 3] float32
+
         torch.cuda.empty_cache()
 
         # Save predictions to disk instead of keeping in memory
@@ -674,6 +772,7 @@ class DA3_Streaming:
                 if self.config["Model"]["save_depth_conf_result"]:
                     predictions = chunk_data_first
                     self.save_depth_conf_result(predictions, 0, 1, np.eye(3), np.array([0, 0, 0]))
+                self._save_aligned_gaussian_ply(0, chunk_data_first, 1.0, np.eye(3), np.zeros(3))
 
             points = aligned_chunk_data["world_points"].reshape(-1, 3)
             colors = (aligned_chunk_data["images"].reshape(-1, 3)).astype(np.uint8)
@@ -688,6 +787,8 @@ class DA3_Streaming:
                 * self.config["Model"]["Pointcloud_Save"]["conf_threshold_coef"],
                 sample_ratio=self.config["Model"]["Pointcloud_Save"]["sample_ratio"],
             )
+
+            self._save_aligned_gaussian_ply(chunk_idx + 1, chunk_data, s, R, t)
 
             if self.config["Model"]["save_depth_conf_result"]:
                 predictions = chunk_data
@@ -923,5 +1024,9 @@ if __name__ == "__main__":
     input_dir = os.path.join(save_dir, "pcd")
     print("Saving all the point clouds")
     merge_ply_files(input_dir, all_ply_path)
+    gs_input_dir = os.path.join(save_dir, "gs_ply")
+    gs_output_path = os.path.join(gs_input_dir, "combined_gs.ply")
+    print("Saving all the gaussian splatting exports")
+    merge_gs_ply_files(gs_input_dir, gs_output_path,downsample = 5.0)
     print("DA3-Streaming done.")
     sys.exit()

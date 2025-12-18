@@ -106,6 +106,7 @@ def inverse_sigmoid(x):
     return torch.log(x / (1 - x))
 
 
+
 def save_gaussian_ply(
     gaussians: Gaussians,
     save_path: str,
@@ -117,6 +118,7 @@ def save_gaussian_ply(
     prune_by_depth_percent: Optional[float] = 1.0,
     prune_border_gs: Optional[bool] = True,
     match_3dgs_mcmc_dev: Optional[bool] = False,
+    conf_mask = None,
 ):
     b = gaussians.means.shape[0]
     assert b == 1, "must set batch_size=1 when exporting 3D gaussians"
@@ -128,7 +130,7 @@ def save_gaussian_ply(
     world_rotations = gaussians.rotations
     gs_scales = gaussians.scales
     gs_opacities = inverse_sigmoid(gaussians.opacities) if inv_opacity else gaussians.opacities
-
+    
     # Create a mask to filter the Gaussians.
 
     # TODO: prune the sky region here
@@ -150,10 +152,14 @@ def save_gaussian_ply(
         ).view(-1, 1, 1)
         d_mask = (in_depths[..., 0] <= d_percentile).unsqueeze(-1)
         mask = mask & d_mask
+
+    if conf_mask is not None:
+        mask = mask & torch.tensor(conf_mask).cuda().unsqueeze(-1)
+        
     mask = mask.squeeze(-1)  # v h w
 
     # helper fn, must place after mask
-    def trim_select_reshape(element):
+    def trim_select_reshape(element,mask):
         selected_element = rearrange(
             element[0], "(v h w) ... -> v h w ...", v=src_v, h=out_h, w=out_w
         )
@@ -161,11 +167,11 @@ def save_gaussian_ply(
         return selected_element
 
     export_ply(
-        means=trim_select_reshape(world_means),
-        scales=trim_select_reshape(gs_scales),
-        rotations=trim_select_reshape(world_rotations),
-        harmonics=trim_select_reshape(world_shs),
-        opacities=trim_select_reshape(gs_opacities),
+        means=trim_select_reshape(world_means,mask),
+        scales=trim_select_reshape(gs_scales,mask),
+        rotations=trim_select_reshape(world_rotations,mask),
+        harmonics=trim_select_reshape(world_shs,mask),
+        opacities=trim_select_reshape(gs_opacities,mask),
         path=Path(save_path),
         shift_and_scale=shift_and_scale,
         save_sh_dc_only=save_sh_dc_only,
