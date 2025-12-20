@@ -143,6 +143,8 @@ def export_to_glb(
         prediction.conf,
         conf_thr,
     )
+    if not os.path.exists(export_dir):
+        os.makedirs(export_dir)
     _save_pointcloud_with_open3d(points, colors, export_dir)
     # 5) Based on first camera orientation + glTF axis system, center by point cloud,
     # construct alignment transform, and apply to point cloud

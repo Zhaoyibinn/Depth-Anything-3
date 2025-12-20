@@ -22,6 +22,8 @@ import os
 import shutil
 import sys
 from datetime import datetime
+from typing import Dict, List, Optional, Tuple
+
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
@@ -49,6 +51,7 @@ from safetensors.torch import load_file
 from depth_anything_3.api import DepthAnything3
 from depth_anything_3.model.utils.transform import mat_to_quat, quat_to_mat, standardize_quaternion
 from depth_anything_3.specs import Gaussians, Prediction
+from depth_anything_3.utils.export.colmap import export_to_colmap
 from depth_anything_3.utils.gsply_helpers import save_gaussian_ply
 
 matplotlib.use("Agg")
@@ -111,6 +114,74 @@ def depth_to_point_cloud_vectorized(depth, intrinsics, extrinsics, device=None):
         point_cloud_world = point_cloud_world.cpu().numpy()
 
     return point_cloud_world
+
+
+def rotation_matrices_to_euler_xyz(rot_mats: np.ndarray) -> np.ndarray:
+    """Convert (N, 3, 3) rotation matrices to Euler angles (x=roll,y=pitch,z=yaw) in degrees."""
+
+    sy = np.sqrt(rot_mats[..., 0, 0] ** 2 + rot_mats[..., 1, 0] ** 2)
+    singular = sy < 1e-6
+
+    x = np.where(
+        ~singular,
+        np.arctan2(rot_mats[..., 2, 1], rot_mats[..., 2, 2]),
+        np.arctan2(-rot_mats[..., 1, 2], rot_mats[..., 1, 1]),
+    )
+    y = np.where(~singular, np.arctan2(-rot_mats[..., 2, 0], sy), np.arctan2(-rot_mats[..., 2, 0], sy))
+    z = np.where(~singular, np.arctan2(rot_mats[..., 1, 0], rot_mats[..., 0, 0]), np.zeros_like(sy))
+
+    euler_deg = np.rad2deg(np.stack([x, y, z], axis=-1))
+    return euler_deg
+
+
+def quaternion_to_rotation_matrix(qw: float, qx: float, qy: float, qz: float) -> np.ndarray:
+    """Return rotation matrix from quaternion (w, x, y, z)."""
+    q = np.array([qw, qx, qy, qz], dtype=np.float64)
+    norm = np.linalg.norm(q)
+    if norm < 1e-12:
+        return np.eye(3, dtype=np.float32)
+    q /= norm
+    qw, qx, qy, qz = q
+    xx = qx * qx
+    yy = qy * qy
+    zz = qz * qz
+    xy = qx * qy
+    xz = qx * qz
+    yz = qy * qz
+    wx = qw * qx
+    wy = qw * qy
+    wz = qw * qz
+    s = 2.0
+    rot = np.array(
+        [
+            [1 - s * (yy + zz), s * (xy - wz), s * (xz + wy)],
+            [s * (xy + wz), 1 - s * (xx + zz), s * (yz - wx)],
+            [s * (xz - wy), s * (yz + wx), 1 - s * (xx + yy)],
+        ],
+        dtype=np.float32,
+    )
+    return rot
+
+
+def parse_colmap_images_txt(file_path: str) -> Dict[str, np.ndarray]:
+    """Parse COLMAP images.txt and return mapping image name -> 4x4 extrinsic."""
+    poses: Dict[str, np.ndarray] = {}
+    with open(file_path, "r") as f:
+        for line in f:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split()
+            if len(parts) < 10:
+                continue
+            image_name = parts[9] if len(parts) >= 10 else parts[-1]
+            qw, qx, qy, qz = map(float, parts[1:5])
+            tx, ty, tz = map(float, parts[5:8])
+            extrinsic = np.eye(4, dtype=np.float32)
+            extrinsic[:3, :3] = quaternion_to_rotation_matrix(qw, qx, qy, qz)
+            extrinsic[:3, 3] = np.array([tx, ty, tz], dtype=np.float32)
+            poses[image_name] = extrinsic
+    return poses
 
 
 def remove_duplicates(data_list):
@@ -206,9 +277,12 @@ def save_gaussian_ply_from_prediction(
 
 
 class DA3_Streaming:
-    def __init__(self, image_dir, save_dir, config):
+    def __init__(self, image_dir, save_dir, config, K_cam_path=None, pose_cam_path=None):
         self.config = config
 
+        self.K_cam_path = K_cam_path
+        self.pose_cam_path = pose_cam_path
+        
         self.chunk_size = self.config["Model"]["chunk_size"]
         self.overlap = self.config["Model"]["overlap"]
         self.overlap_s = 0
@@ -238,6 +312,9 @@ class DA3_Streaming:
         self.all_camera_intrinsics = []
 
         self.delete_temp_files = self.config["Model"]["delete_temp_files"]
+
+        self.camera_intrinsics_base: Optional[np.ndarray] = None
+        self.pose_cam_extrinsics: Dict[str, np.ndarray] = {}
 
         print("Loading model...")
 
@@ -274,6 +351,51 @@ class DA3_Streaming:
             self.loop_detector.load_model()
 
         print("init done.")
+
+    def _prepare_camera_parameters(self):
+        """Load intrinsics/pose_cam data after image list is known."""
+        if self.K_cam_path is not None:
+            if not os.path.exists(self.K_cam_path):
+                raise FileNotFoundError(f"K matrix not found: {self.K_cam_path}")
+            self.camera_intrinsics_base = np.loadtxt(self.K_cam_path).astype(np.float32)
+
+        if self.pose_cam_path is not None:
+            if not os.path.exists(self.pose_cam_path):
+                raise FileNotFoundError(f"pose_cam file not found: {self.pose_cam_path}")
+            self.pose_cam_extrinsics = parse_colmap_images_txt(self.pose_cam_path)
+            if not self.pose_cam_extrinsics:
+                raise ValueError(f"No poses parsed from {self.pose_cam_path}")
+            missing = [
+                os.path.basename(path)
+                for path in self.img_list
+                if os.path.basename(path) not in self.pose_cam_extrinsics
+            ]
+            if missing:
+                raise ValueError(
+                    "pose_cam file missing entries for: "
+                    + ", ".join(missing[:5])
+                    + ("..." if len(missing) > 5 else "")
+                )
+
+    def _collect_camera_parameters(self, image_paths: List[str]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Return extrinsics and intrinsics arrays matching the provided image paths."""
+        extrinsics = None
+        if self.pose_cam_extrinsics:
+            extrinsics_list = []
+            for path in image_paths:
+                name = os.path.basename(path)
+                if name not in self.pose_cam_extrinsics:
+                    raise ValueError(f"Missing pose for image: {name}")
+                extrinsics_list.append(self.pose_cam_extrinsics[name])
+            extrinsics = np.stack(extrinsics_list, axis=0)
+
+        intrinsics = None
+        if self.camera_intrinsics_base is not None:
+            intrinsics = np.repeat(
+                self.camera_intrinsics_base[None, ...], len(image_paths), axis=0
+            )
+
+        return extrinsics, intrinsics
 
     def _save_aligned_gaussian_ply(self, chunk_idx, predictions, s, R, t):
         if predictions is None or getattr(predictions, "gaussians", None) is None:
@@ -364,10 +486,15 @@ class DA3_Streaming:
         with torch.no_grad():
             with torch.cuda.amp.autocast(dtype=self.dtype):
                 images = chunk_image_paths
-                # images: ['xxx.png', 'xxx.png', ...]
-
-                predictions = self.model.inference(images, ref_view_strategy=ref_view_strategy,infer_gs=True)
-                # predictions = self.model.inference(images, ref_view_strategy=ref_view_strategy)
+                extrinsics_batch, intrinsics_batch = self._collect_camera_parameters(images)
+                inference_kwargs = dict(ref_view_strategy=ref_view_strategy, infer_gs=True)
+                if extrinsics_batch is not None:
+                    inference_kwargs["extrinsics"] = extrinsics_batch
+                if intrinsics_batch is not None:
+                    inference_kwargs["intrinsics"] = intrinsics_batch
+                inference_kwargs["export_dir"] = f"./output/chunk{chunk_idx}"
+                inference_kwargs['export_format']="glb-gs_ply"
+                predictions = self.model.inference(images, **inference_kwargs)
 
                 predictions.depth = np.squeeze(predictions.depth)
                 predictions.conf -= 1.0
@@ -377,6 +504,35 @@ class DA3_Streaming:
                 print(predictions.conf.shape)  # [N, H, W] float32
                 print(predictions.extrinsics.shape)  # [N, 3, 4] float32 (w2c)
                 print(predictions.intrinsics.shape)  # [N, 3, 3] float32
+
+                
+                # provided_extrinsics = inference_kwargs.get("extrinsics")
+                # if provided_extrinsics is not None:
+                #     provided_extrinsics_3x4 = (
+                #         provided_extrinsics[:, :3, :]
+                #         if provided_extrinsics.shape[-2:] == (4, 4)
+                #         else provided_extrinsics
+                #     )
+                #     euler_pred = rotation_matrices_to_euler_xyz(predictions.extrinsics[..., :3])
+                #     euler_provided = rotation_matrices_to_euler_xyz(
+                #         provided_extrinsics_3x4[..., :3]
+                #     )
+                #     euler_diff = (euler_pred - euler_provided + 180) % 360 - 180
+                #     print(
+                #         "Euler diff [deg]:"
+                #         f" max={np.max(np.abs(euler_diff)):.4e},"
+                #         f" mean={np.mean(euler_diff):.4e},"
+                #         f" min={np.min(euler_diff):.4e}"
+                #     )
+                #     trans_pred = predictions.extrinsics[..., 3]
+                #     trans_provided = provided_extrinsics_3x4[..., 3]
+                #     trans_diff = np.abs(trans_pred - trans_provided)
+                #     print(
+                #         "Translation diff [m]:"
+                #         f" max={trans_diff.max():.4e},"
+                #         f" mean={trans_diff.mean():.4e},"
+                #         f" min={trans_diff.min():.4e}"
+                #     )
 
         torch.cuda.empty_cache()
 
@@ -741,6 +897,10 @@ class DA3_Streaming:
                 aligned_chunk_data["world_points"], s, R, t
             )
 
+            # aligned_chunk_data["gaussians"] = transform_gaussians_sim3(
+            #     chunk_data.gaussians, s, R, t
+            # )
+
             aligned_chunk_data["conf"] = chunk_data.conf
             aligned_chunk_data["images"] = chunk_data.processed_images
 
@@ -795,7 +955,8 @@ class DA3_Streaming:
                 predictions.depth *= s
                 self.save_depth_conf_result(predictions, chunk_idx + 1, s, R, t)
 
-        self.save_camera_poses()
+        all_poses, all_intrinsics = self.save_camera_poses()
+        self._export_to_colmap(all_poses, all_intrinsics)
 
         print("Done.")
 
@@ -809,6 +970,8 @@ class DA3_Streaming:
         if len(self.img_list) == 0:
             raise ValueError(f"[DIR EMPTY] No images found in {self.img_dir}!")
         print(f"Found {len(self.img_list)} images")
+
+        self._prepare_camera_parameters()
 
         self.process_long_sequence()
 
@@ -917,6 +1080,68 @@ class DA3_Streaming:
 
         print(f"Camera poses visualization saved to {ply_path}")
 
+        return all_poses, all_intrinsics
+
+    def _export_to_colmap(self, all_poses, all_intrinsics):
+        """Assemble final predictions and write COLMAP-friendly files."""
+
+        if not all_poses or not self.img_list:
+            print("Skipping COLMAP export because poses or images are missing")
+            return
+
+        depth_chunks = []
+        conf_chunks = []
+        image_chunks = []
+        num_chunks = len(self.all_camera_poses)
+
+        for chunk_idx, (chunk_range, _) in enumerate(self.all_camera_poses):
+            chunk_path = os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy")
+            if not os.path.exists(chunk_path):
+                continue
+            chunk_data = np.load(chunk_path, allow_pickle=True).item()
+            total_frames = chunk_data.depth.shape[0]
+            start_local = 0 if chunk_idx == 0 else self.overlap_s
+            end_local = total_frames
+            if chunk_idx < num_chunks - 1:
+                end_local = total_frames - self.overlap_e
+            if start_local >= end_local:
+                continue
+            depth_chunks.append(chunk_data.depth[start_local:end_local])
+            conf_chunks.append(chunk_data.conf[start_local:end_local])
+            image_chunks.append(chunk_data.processed_images[start_local:end_local])
+
+        if not depth_chunks:
+            print("No chunk data was available for COLMAP export")
+            return
+
+        depth_array = np.concatenate(depth_chunks, axis=0)
+        conf_array = np.concatenate(conf_chunks, axis=0)
+        images_array = np.concatenate(image_chunks, axis=0)
+
+        if depth_array.shape[0] != len(all_poses):
+            raise ValueError(
+                "Mismatch between aggregated depth frames and computed poses for COLMAP export"
+            )
+
+        intrinsics_array = np.stack(all_intrinsics)
+        c2w_array = np.stack(all_poses)
+        w2c_array = np.linalg.inv(c2w_array)
+        extrinsics_array = w2c_array[:, :3, :]
+
+        prediction = Prediction(
+            depth=depth_array,
+            is_metric=1,
+            conf=conf_array,
+            extrinsics=extrinsics_array,
+            intrinsics=intrinsics_array,
+            processed_images=images_array,
+        )
+
+        export_dir = os.path.join(self.output_dir, "colmap")
+        os.makedirs(export_dir, exist_ok=True)
+        print(f"Exporting {len(self.img_list)} views to COLMAP at {export_dir}")
+        export_to_colmap(prediction, export_dir, self.img_list)
+
     def close(self):
         """
         Clean up temporary files and calculate reclaimed disk space.
@@ -989,6 +1214,10 @@ if __name__ == "__main__":
         default="./configs/base_config.yaml",
         help="Image path",
     )
+    parser.add_argument("--K_cam", type=str,default=None, help="K path")
+
+    parser.add_argument("--pose_cam", type=str,default=None, help="pose path")
+    
     parser.add_argument("--output_dir", type=str, required=False, default=None, help="Output path")
     args = parser.parse_args()
 
@@ -1012,7 +1241,13 @@ if __name__ == "__main__":
     if config["Model"]["align_lib"] == "numba":
         warmup_numba()
 
-    da3_streaming = DA3_Streaming(image_dir, save_dir, config)
+    da3_streaming = DA3_Streaming(
+        image_dir,
+        save_dir,
+        config,
+        K_cam_path=args.K_cam,
+        pose_cam_path=args.pose_cam,
+    )
     da3_streaming.run()
     da3_streaming.close()
 
@@ -1027,6 +1262,6 @@ if __name__ == "__main__":
     gs_input_dir = os.path.join(save_dir, "gs_ply")
     gs_output_path = os.path.join(gs_input_dir, "combined_gs.ply")
     print("Saving all the gaussian splatting exports")
-    merge_gs_ply_files(gs_input_dir, gs_output_path,downsample = 5.0)
+    merge_gs_ply_files(gs_input_dir, gs_output_path,downsample = 5.0,solid = 5.0)
     print("DA3-Streaming done.")
     sys.exit()

@@ -15,7 +15,7 @@
 from math import isqrt
 import torch
 from einops import einsum
-
+torch.backends.cuda.preferred_linalg_library("magma")
 try:
     from e3nn.o3 import matrix_to_angles, wigner_D
 except ImportError:

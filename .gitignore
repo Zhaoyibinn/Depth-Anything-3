@@ -41,3 +41,7 @@ output
 test.png
 test.ply
 test.py
+
+da3_streaming/weights_*
+
+data_test

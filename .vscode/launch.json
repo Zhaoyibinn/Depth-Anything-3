@@ -14,10 +14,12 @@
             "console": "integratedTerminal",
             "args": [
 
-                "--image_dir", "data/milk_iphone_long/images_masked", 
+                "--image_dir", "data_test/data_clean/tum/desk/images", 
                 // "--image_dir", "data/milk_iphone_short/images", 
                 "--output_dir", "output", 
-                "--config", "da3_streaming/configs/base_config.yaml"
+                "--config", "da3_streaming/configs/base_config.yaml",
+                "--K_cam", "data_test/data_clean/tum/desk/K.txt",
+                "--pose_cam", "data_test/data_clean/tum/desk/gt/images.txt"
             ]
         },
         {

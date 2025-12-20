@@ -24,6 +24,8 @@ from depth_anything_3.utils.logger import logger
 
 from .glb import _depths_to_world_points_with_colors
 
+import open3d as o3d
+
 
 def export_to_colmap(
     prediction: Prediction,
@@ -42,12 +44,40 @@ def export_to_colmap(
         prediction.conf,
         conf_thresh,
     )
-    num_points = len(points)
-    logger.info(f"Exporting to COLMAP with {num_points} points")
+
     num_frames = len(prediction.processed_images)
     h, w = prediction.processed_images.shape[1:3]
     points_xyf = _create_xyf(num_frames, h, w)
     points_xyf = points_xyf[prediction.conf >= conf_thresh]
+
+    logger.info(f"原始点云个数： {len(points)}")
+
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(points)
+    pcd.colors = o3d.utility.Vector3dVector(colors / 255.0)
+
+    downsample_voxel = 0.005
+    down_pcd, voxel_indices, _ = pcd.voxel_down_sample_and_trace(
+        voxel_size=downsample_voxel,
+        min_bound=pcd.get_min_bound(),
+        max_bound=pcd.get_max_bound(),
+    )
+
+    selected_xyf = []
+    for idx_list in voxel_indices:
+        # if not idx_list:
+        #     continue
+        selected_xyf.append(points_xyf[idx_list[0]])
+    # if selected_xyf:
+    points_xyf = np.stack(selected_xyf, axis=0)
+    # else:
+    #     points_xyf = np.zeros((0, 3), dtype=np.int32)
+
+    points = np.asarray(down_pcd.points)
+    colors = np.asarray(down_pcd.colors) * 255.0
+
+    num_points = len(points)
+    logger.info(f"Exporting to COLMAP with {num_points} points")
 
     # 2. Set Reconstruction
     reconstruction = pycolmap.Reconstruction()

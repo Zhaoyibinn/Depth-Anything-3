@@ -36,15 +36,16 @@ def parse_args() -> argparse.Namespace:
         description="Keep one image every (n+1) files inside a folder and delete the rest."
     )
     parser.add_argument(
-        "folder",
-        type=Path,
-        default=Path("data/milk_iphone_long copy/images"),
+        "--folder",
+        type=str,
+        default="data/milk_iphone_long copy/images",
         nargs="?",
         help="Target folder containing the images",
     )
     parser.add_argument(
-        "-n",
+        "--n",
         "--interval",
+        dest="interval",
         type=int,
         required=True,
         help="Number of files to skip between kept files",
@@ -59,6 +60,6 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
-    if not args.folder.exists():
+    if not Path(args.folder).exists():
         raise FileNotFoundError(args.folder)
-    main(args.folder, args.interval, args.dry_run)
+    main(Path(args.folder), args.interval, args.dry_run)

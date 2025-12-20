@@ -16,6 +16,7 @@ from typing import Optional
 import torch
 from einops import einsum, rearrange, repeat
 from torch import nn
+# torch.backends.cuda.preferred_linalg_library('magma')
 
 from depth_anything_3.model.utils.transform import cam_quat_xyzw_to_world_quat_wxyz
 from depth_anything_3.specs import Gaussians
@@ -24,6 +25,7 @@ from depth_anything_3.utils.pose_align import batch_align_poses_umeyama
 from depth_anything_3.utils.sh_helpers import rotate_sh
 
 import logging
+import numpy as np
 
 class GaussianAdapter(nn.Module):
 
@@ -49,7 +51,7 @@ class GaussianAdapter(nn.Module):
         # self.pred_offset_depth =False
         # self.pred_offset_xy = False
         
-        self.offset = True
+        self.offset = False
 
 
         # Create a mask for the spherical harmonics coefficients. This ensures that at
@@ -114,6 +116,9 @@ class GaussianAdapter(nn.Module):
                 pose_scales, "b -> b () ()"
             )  # [b, i, j]
             gs_depths = gs_depths * rearrange(pose_scales, "b -> b () () ()")  # [b, v, h, w]
+
+
+
         # 1.3) casting xy in image space
         xy_ray, _ = sample_image_grid((H, W), device)
         xy_ray = xy_ray[None, None, ...].expand(b, v, -1, -1, -1)  # b v h w xy
@@ -125,18 +130,65 @@ class GaussianAdapter(nn.Module):
                 offset_xy = raw_gaussians[..., :2]
                 xy_ray = xy_ray + offset_xy * pixel_size
             raw_gaussians = raw_gaussians[..., 2:]  # skip the offset_xy
-        # 1.4) unproject depth + xy to world ray
-        origins, directions = get_world_rays(
-            xy_ray,
-            repeat(cam2worlds, "b v i j -> b v h w i j", h=H, w=W),
-            repeat(intr_normed, "b v i j -> b v h w i j", h=H, w=W),
-        )
-        gs_means_world = origins + directions * gs_depths[..., None]
-        gs_means_world = rearrange(gs_means_world, "b v h w d -> b (v h w) d")
+        # # 1.4) unproject depth + xy to world ray
+        # origins, directions = get_world_rays(
+        #     xy_ray,
+        #     repeat(cam2worlds, "b v i j -> b v h w i j", h=H, w=W),
+        #     repeat(intr_normed, "b v i j -> b v h w i j", h=H, w=W),
+        # )
+        # gs_means_world = origins + directions * gs_depths[..., None]
+        # gs_means_world = rearrange(gs_means_world, "b v h w d -> b (v h w) d")
         # 生成高斯中心均值
+            
+        def _as_homogeneous44(ext: np.ndarray) -> np.ndarray:
+            """
+            Accept (4,4) or (3,4) extrinsic parameters, return (4,4) homogeneous matrix.
+            """
+            if ext.shape == (4, 4):
+                return ext
+            if ext.shape == (3, 4):
+                H = np.eye(4, dtype=ext.dtype)
+                H[:3, :4] = ext
+                return H
+            raise ValueError(f"extrinsic must be (4,4) or (3,4), got {ext.shape}")
+
+        us, vs = np.meshgrid(np.arange(W), np.arange(H))
+        ones = np.ones_like(us)
+        pix = np.stack([us, vs, ones], axis=-1).reshape(-1, 3)  # (H*W,3)
+
+        pts_all, col_all = [], []
+        for i in range(extrinsics.shape[1]):
+            d = gs_depths[0][i].cpu().detach().numpy()  # (H,W)
+            valid = np.isfinite(d) & (d > 0)
+
+            d_flat = d.reshape(-1)
+            vidx = np.flatnonzero(valid.reshape(-1))
+
+            K_inv = np.linalg.inv(intrinsics[0][i].cpu().detach().numpy())  # (3,3)
+            if gt_extrinsics is not None:
+                c2w = np.linalg.inv(_as_homogeneous44(gt_extrinsics[0][i].float().cpu().detach().numpy()))  # (4,4)
+            else:
+                c2w = np.linalg.inv(_as_homogeneous44(extrinsics[0][i].cpu().detach().numpy()))  # (4,4)
+
+            rays = K_inv @ pix[vidx].T  # (3,M)
+            Xc = rays * d_flat[vidx][None, :]  # (3,M)
+            Xc_h = np.vstack([Xc, np.ones((1, Xc.shape[1]))])
+            Xw = (c2w @ Xc_h)[:3].T.astype(np.float32)  # (M,3)
+
+            pts_all.append(Xw)
+        pts_all_flatten = np.concatenate(pts_all, axis=0)
+        gs_means_world = torch.from_numpy(pts_all_flatten).to(device).unsqueeze(0)
+
+
+
+
 
         # 2. compute other GS attributes
-        scales, rotations, sh = raw_gaussians.split((3, 4, 3 * self.d_sh), dim=-1)
+        try:
+            scales, rotations, sh = raw_gaussians.split((3, 4, 3 * self.d_sh), dim=-1)
+        except:
+            scales, rotations, sh = raw_gaussians.split((3, 4, 3 * 9), dim=-1)
+            sh = sh[:, :, :, :, :3 * self.d_sh]
 
         # 2.1) 3DGS scales
         # make the scale invarient to resolution

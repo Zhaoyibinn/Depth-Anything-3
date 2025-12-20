@@ -18,6 +18,7 @@ import bisect
 import glob
 import os
 import numpy as np
+from numpy.lib import recfunctions as rfn
 import trimesh
 from loop_utils.alignment_torch import robust_weighted_estimate_sim3_torch
 from loop_utils.alignment_triton import robust_weighted_estimate_sim3_triton
@@ -545,66 +546,50 @@ def compute_sim3_ab(S_a, S_b):
 
 
 def merge_ply_files(input_dir, output_path):
-    """
-    Merge all PLY files in a directory into one file (without loading into memory)
-
-    Args:
-    - input_dir: Input directory containing multiple '{idx}_pcd.ply' files
-    - output_path: Output file path (e.g., 'combined.ply')
-    """
+    """Merge all PLY point clouds that follow the '{idx}_pcd.ply' naming pattern."""
 
     print("Merging PLY files...")
-
-    input_files = sorted(glob.glob(os.path.join(input_dir, "*_pcd.ply")))
+    all_files = sorted(glob.glob(os.path.join(input_dir, "*_pcd.ply")))
+    target_basename = os.path.basename(output_path)
+    input_files = [f for f in all_files if os.path.basename(f) != target_basename]
 
     if not input_files:
         print("No PLY files found")
         return
 
-    idx_file = 0
-    len(input_files)
-
+    vertex_collect = []
     total_vertices = 0
-    for file in input_files:  # Count total vertices
-        with open(file, "rb") as f:
-            for line in f:
-                if line.startswith(b"element vertex"):
-                    vertex_count = int(line.split()[-1])
-                    total_vertices += vertex_count
-                elif line.startswith(b"end_header"):
-                    break
 
-    with open(output_path, "wb") as out_f:
-        # Write new header
-        out_f.write(b"ply\n")
-        out_f.write(b"format binary_little_endian 1.0\n")
-        out_f.write(f"element vertex {total_vertices}\n".encode())
-        out_f.write(b"property float x\n")
-        out_f.write(b"property float y\n")
-        out_f.write(b"property float z\n")
-        out_f.write(b"property uchar red\n")
-        out_f.write(b"property uchar green\n")
-        out_f.write(b"property uchar blue\n")
-        out_f.write(b"end_header\n")
+    for idx, file in enumerate(input_files):
+        print(f"Reading {idx + 1}/{len(input_files)}: {file}")
+        try:
+            ply_data = PlyData.read(file)
+        except Exception as exc:  # early EOF or other parse errors
+            print(f"Warning: Skipping {file} due to parse error: {exc}")
+            continue
+        if "vertex" not in ply_data:
+            continue
+        vertex_data = ply_data["vertex"].data
+        total_vertices += len(vertex_data)
+        vertex_collect.append(vertex_data)
 
-        for file in input_files:
-            print(f"Processing {idx_file}/{len(input_files)}: {file}")
-            idx_file += 1
-            with open(file, "rb") as in_f:
-                # Skip the head
-                in_header = True
-                while in_header:
-                    line = in_f.readline()
-                    if line.startswith(b"end_header"):
-                        in_header = False
-                data = in_f.read()
-                out_f.write(data)
+    if total_vertices == 0:
+        print("No vertex data found in PLY files")
+        return
 
-    print(f"Merge completed! Total points: {total_vertices}")
-    print(f"Output file: {output_path}")
+    combined = np.concatenate(vertex_collect)
+
+    # Ensure we have consistent x/y/z and colors before writing
+    expected_props = ["x", "y", "z", "red", "green", "blue"]
+    if not all(prop in combined.dtype.names for prop in expected_props):
+        raise ValueError("Input PLYs must contain x,y,z,red,green,blue properties")
+
+    print(f"Writing merged PLY with {total_vertices} vertices to {output_path}")
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    PlyData([PlyElement.describe(combined, "vertex")]).write(output_path)
 
 
-def merge_gs_ply_files(input_dir, output_path, downsample=1.0):
+def merge_gs_ply_files(input_dir, output_path, downsample=1.0,solid=False):
     """Merge Gaussian splatting PLY exports into a single file."""
 
     print("Merging GS PLY files...")
@@ -620,8 +605,10 @@ def merge_gs_ply_files(input_dir, output_path, downsample=1.0):
         ply_data = PlyData.read(file)
         vertex_data = ply_data["vertex"].data
         merged_vertices.append(vertex_data)
-
     all_vertices = np.concatenate(merged_vertices)
+    if solid!=False:
+        all_vertices["opacity"] += solid
+    all_vertices = np.ascontiguousarray(all_vertices)
     downsample_step = max(1, int(round(downsample)))
     if downsample_step > 1:
         all_vertices = np.ascontiguousarray(all_vertices[::downsample_step])
